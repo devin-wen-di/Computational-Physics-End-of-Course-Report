@@ -1,0 +1,11 @@
+[package]
+name = "skeleton"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common = { path = "../common" }
+anyhow.workspace = true
+clap.workspace = true
+pyo3.workspace = true
+itertools.workspace = true

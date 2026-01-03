@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>贝叶斯优化教学演示</title>
+    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { height: 100%; font-family: Arial, sans-serif; overflow: hidden; }
+        .container { display: flex; flex-direction: column; height: 100vh; }
+        .top-section { height: 70%; display: flex; }
+        .bottom-section { height: 30%; display: flex; align-items: center; padding: 10px 20px; background: #f5f5f5; }
+        .left-plot { width: 80%; height: 100%; }
+        .right-plot { width: 20%; height: 100%; }
+        .slider-area { width: 80%; padding-right: 20px; }
+        .button-area { width: 20%; display: flex; flex-direction: column; gap: 10px; }
+        .slider-container { display: flex; flex-direction: column; }
+        .slider-container label { margin-bottom: 5px; font-size: 14px; color: #333; }
+        input[type="range"] { width: 100%; height: 8px; cursor: pointer; }
+        .slider-value { text-align: center; margin-top: 5px; font-size: 14px; color: #666; }
+        button { padding: 12px 20px; font-size: 14px; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #fff; transition: all 0.2s; }
+        button:hover { background: #e0e0e0; }
+        button:active { background: #d0d0d0; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="top-section">
+            <div id="leftPlot" class="left-plot"></div>
+            <div id="rightPlot" class="right-plot"></div>
+        </div>
+        <div class="bottom-section">
+            <div class="slider-area">
+                <div class="slider-container">
+                    <label>预测位置 x*</label>
+                    <input type="range" id="xSlider" min="-1" max="1" step="0.001" value="0">
+                    <div class="slider-value">x* = <span id="sliderValue">0.000</span></div>
+                </div>
+            </div>
+            <div class="button-area">
+                <button id="toggleBtn">显示真实函数</button>
+                <button id="resetBtn">重置</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+    // ========== 配置参数 ==========
+    const CONFIG = {
+        xMin: -1, xMax: 1,
+        yMin: -7, yMax: 7,
+        gridPoints: 200,
+        lengthScale: 0.3,
+        noiseVariance: 0.002,
+        signalVariance: 3.0,
+        initialX: [-0.6, 0.0, 0.7]
+    };
+
+    // ========== 状态变量 ==========
+    let state = {
+        X: [],  // 观测点 x
+        y: [],  // 观测点 y
+        xStar: 0,
+        showTrue: false
+    };
+
+    // ========== 真实函数 ==========
+    // 2. 超多峰 + 全局趋势（20+个峰，BO 很容易卡局部最优）
+    function trueFunction(x) {
+        return 0.5*x + 3*Math.sin(4*x) + 2*Math.sin(12*x) + Math.sin(25*x);
+    }
+    // ========== 矩阵运算工具 ==========
+    const Matrix = {
+        // 创建零矩阵
+        zeros: (rows, cols) => Array.from({length: rows}, () => Array(cols).fill(0)),
+        
+        // Cholesky 分解 (返回下三角矩阵 L，使得 A = L * L^T)
+        cholesky: (A) => {
+            const n = A.length;
+            const L = Matrix.zeros(n, n);
+            for (let i = 0; i < n; i++) {
+                for (let j = 0; j <= i; j++) {
+                    let sum = 0;
+                    for (let k = 0; k < j; k++) sum += L[i][k] * L[j][k];
+                    if (i === j) {
+                        L[i][j] = Math.sqrt(Math.max(A[i][i] - sum, 1e-10));
+                    } else {
+                        L[i][j] = (A[i][j] - sum) / L[j][j];
+                    }
+                }
+            }
+            return L;
+        },
+        
+        // 前向替换求解 L * x = b
+        forwardSolve: (L, b) => {
+            const n = L.length;
+            const x = Array(n).fill(0);
+            for (let i = 0; i < n; i++) {
+                let sum = 0;
+                for (let j = 0; j < i; j++) sum += L[i][j] * x[j];
+                x[i] = (b[i] - sum) / L[i][i];
+            }
+            return x;
+        },
+        
+        // 后向替换求解 L^T * x = b
+        backwardSolve: (L, b) => {
+            const n = L.length;
+            const x = Array(n).fill(0);
+            for (let i = n - 1; i >= 0; i--) {
+                let sum = 0;
+                for (let j = i + 1; j < n; j++) sum += L[j][i] * x[j];
+                x[i] = (b[i] - sum) / L[i][i];
+            }
+            return x;
+        },
+        
+        // 用 Cholesky 求解线性方程组 A * x = b
+        choleskySolve: (L, b) => {
+            const y = Matrix.forwardSolve(L, b);
+            return Matrix.backwardSolve(L, y);
+        }
+    };
+
+    // ========== RBF 核函数 ==========
+    function rbfKernel(x1, x2, lengthScale, signalVar) {
+        const diff = x1 - x2;
+        return signalVar * Math.exp(-0.5 * diff * diff / (lengthScale * lengthScale));
+    }
+
+    // ========== 高斯过程回归 ==========
+    function gpPredict(X_train, y_train, X_test) {
+        const n = X_train.length;
+        const m = X_test.length;
+        const ls = CONFIG.lengthScale;
+        const sv = CONFIG.signalVariance;
+        const nv = CONFIG.noiseVariance;
+        
+        if (n === 0) {
+            // 无观测数据时返回先验
+            return {
+                mean: Array(m).fill(0),
+                std: Array(m).fill(Math.sqrt(sv))
+            };
+        }
+        
+        // 构建 K(X, X) + σ²I
+        const K = Matrix.zeros(n, n);
+        for (let i = 0; i < n; i++) {
+            for (let j = 0; j < n; j++) {
+                K[i][j] = rbfKernel(X_train[i], X_train[j], ls, sv);
+                if (i === j) K[i][j] += nv;
+            }
+        }
+        
+        // Cholesky 分解
+        const L = Matrix.cholesky(K);
+        const alpha = Matrix.choleskySolve(L, y_train);
+        
+        // 预测
+        const mean = Array(m);
+        const std = Array(m);
+        
+        for (let i = 0; i < m; i++) {
+            const x_star = X_test[i];
+            
+            // k(x*, X)
+            const k_star = X_train.map(x => rbfKernel(x_star, x, ls, sv));
+            
+            // 均值: k* · α
+            mean[i] = k_star.reduce((sum, k, j) => sum + k * alpha[j], 0);
+            
+            // 方差: k(x*, x*) - k*^T K^{-1} k*
+            const v = Matrix.forwardSolve(L, k_star);
+            const variance = sv - v.reduce((sum, vi) => sum + vi * vi, 0);
+            std[i] = Math.sqrt(Math.max(variance, 1e-10));
+        }
+        
+        return { mean, std };
+    }
+
+    // ========== 单点预测（用于滑块快速更新） ==========
+    let cachedL = null;
+    let cachedAlpha = null;
+    let cacheValid = false;
+
+    function cacheGPParams() {
+        const n = state.X.length;
+        if (n === 0) {
+            cacheValid = false;
+            return;
+        }
+        
+        const ls = CONFIG.lengthScale;
+        const sv = CONFIG.signalVariance;
+        const nv = CONFIG.noiseVariance;
+        
+        const K = Matrix.zeros(n, n);
+        for (let i = 0; i < n; i++) {
+            for (let j = 0; j < n; j++) {
+                K[i][j] = rbfKernel(state.X[i], state.X[j], ls, sv);
+                if (i === j) K[i][j] += nv;
+            }
+        }
+        
+        cachedL = Matrix.cholesky(K);
+        cachedAlpha = Matrix.choleskySolve(cachedL, state.y);
+        cacheValid = true;
+    }
+
+    function gpPredictSingle(x_star) {
+        if (!cacheValid || state.X.length === 0) {
+            return { mean: 0, std: Math.sqrt(CONFIG.signalVariance) };
+        }
+        
+        const ls = CONFIG.lengthScale;
+        const sv = CONFIG.signalVariance;
+        
+        const k_star = state.X.map(x => rbfKernel(x_star, x, ls, sv));
+        const mean = k_star.reduce((sum, k, j) => sum + k * cachedAlpha[j], 0);
+        const v = Matrix.forwardSolve(cachedL, k_star);
+        const variance = sv - v.reduce((sum, vi) => sum + vi * vi, 0);
+        
+        return { mean, std: Math.sqrt(Math.max(variance, 1e-10)) };
+    }
+
+    // ========== 正态分布 PDF ==========
+    function normalPDF(y, mean, std) {
+        const z = (y - mean) / std;
+        return Math.exp(-0.5 * z * z) / (std * Math.sqrt(2 * Math.PI));
+    }
+
+    // ========== 生成网格数据 ==========
+    function generateGridData() {
+        const xGrid = [];
+        const step = (CONFIG.xMax - CONFIG.xMin) / CONFIG.gridPoints;
+        for (let i = 0; i <= CONFIG.gridPoints; i++) {
+            xGrid.push(CONFIG.xMin + i * step);
+        }
+        return xGrid;
+    }
+
+    // ========== 初始化数据 ==========
+    function initializeData() {
+        state.X = [...CONFIG.initialX];
+        state.y = state.X.map(x => trueFunction(x));
+        state.xStar = 0;
+        state.showTrue = false;
+        cacheGPParams();
+    }
+
+    // ========== 绘图函数 ==========
+    let leftPlotInitialized = false;
+    let rightPlotInitialized = false;
+
+    function updatePlots() {
+        const xGrid = generateGridData();
+        const gp = gpPredict(state.X, state.y, xGrid);
+        
+        // 置信带数据
+        const upper3 = gp.mean.map((m, i) => m + 3 * gp.std[i]);
+        const lower3 = gp.mean.map((m, i) => m - 3 * gp.std[i]);
+        const upper2 = gp.mean.map((m, i) => m + 2 * gp.std[i]);
+        const lower2 = gp.mean.map((m, i) => m - 2 * gp.std[i]);
+        const upper1 = gp.mean.map((m, i) => m + 1 * gp.std[i]);
+        const lower1 = gp.mean.map((m, i) => m - 1 * gp.std[i]);
+        
+        // 真实函数
+        const trueY = xGrid.map(x => trueFunction(x));
+        
+        // 单点预测
+        const pred = gpPredictSingle(state.xStar);
+        
+        // 右图：正态分布
+        const yGridRight = [];
+        const pdfValues = [];
+        const yStep = (CONFIG.yMax - CONFIG.yMin) / 200;
+        for (let i = 0; i <= 200; i++) {
+            const yVal = CONFIG.yMin + i * yStep;
+            yGridRight.push(yVal);
+            pdfValues.push(normalPDF(yVal, pred.mean, pred.std));
+        }
+        // 归一化 PDF 使其在图上好看
+        const maxPdf = Math.max(...pdfValues);
+        const normalizedPdf = pdfValues.map(p => p / maxPdf * 2.5);
+        
+        // ===== 左图数据 =====
+        const leftTraces = [
+            // 3σ 置信带
+            { x: xGrid, y: lower3, mode: 'lines', line: {width: 0}, showlegend: false, hoverinfo: 'skip' },
+            { x: xGrid, y: upper3, mode: 'lines', line: {width: 0}, fill: 'tonexty', fillcolor: 'rgba(31,119,180,0.15)', showlegend: false, hoverinfo: 'skip' },
+            // 2σ 置信带
+            { x: xGrid, y: lower2, mode: 'lines', line: {width: 0}, showlegend: false, hoverinfo: 'skip' },
+            { x: xGrid, y: upper2, mode: 'lines', line: {width: 0}, fill: 'tonexty', fillcolor: 'rgba(31,119,180,0.25)', showlegend: false, hoverinfo: 'skip' },
+            // 1σ 置信带
+            { x: xGrid, y: lower1, mode: 'lines', line: {width: 0}, showlegend: false, hoverinfo: 'skip' },
+            { x: xGrid, y: upper1, mode: 'lines', line: {width: 0}, fill: 'tonexty', fillcolor: 'rgba(31,119,180,0.40)', showlegend: false, hoverinfo: 'skip' },
+            // GP 均值
+            { x: xGrid, y: gp.mean, mode: 'lines', line: {color: 'red', width: 2}, name: 'GP 均值' },
+            // 观测点
+            { x: state.X, y: state.y, mode: 'markers', marker: {color: 'black', size: 8}, 
+              error_y: {type: 'data', array: state.X.map(() => 0.1), visible: true, thickness: 1, color: 'black'},
+              name: '观测点' },
+            // 红色虚线（当前 x 位置）
+            { x: [state.xStar, state.xStar], y: [CONFIG.yMin, CONFIG.yMax], mode: 'lines', 
+              line: {color: 'red', width: 1, dash: 'dash'}, showlegend: false, hoverinfo: 'skip' }
+        ];
+        
+        // 真实函数（可选）
+        if (state.showTrue) {
+            leftTraces.push({
+                x: xGrid, y: trueY, mode: 'lines', 
+                line: {color: 'rgba(80,80,80,1)', width: 1.5}, name: '真实函数'
+            });
+        }
+        
+        const leftLayout = {
+            xaxis: { range: [CONFIG.xMin, CONFIG.xMax], title: 'x' },
+            yaxis: { range: [CONFIG.yMin, CONFIG.yMax], title: 'y' },
+            margin: { l: 50, r: 10, t: 40, b: 40 },
+            legend: { orientation: 'h', y: 1.1, x: 0 },
+            hovermode: 'closest',
+            title: { text: `x* = ${state.xStar.toFixed(3)} → μ = ${pred.mean.toFixed(3)}, σ = ${pred.std.toFixed(3)}`, x: 0.5 }
+        };
+        
+        // ===== 右图数据 =====
+        // μ ± kσ 的标记
+        const markers = [-3, -2, -1, 0, 1, 2, 3].map(k => pred.mean + k * pred.std);
+        
+        const rightTraces = [
+            // 正态分布曲线
+            { x: normalizedPdf, y: yGridRight, mode: 'lines', fill: 'tozerox',
+              line: {color: 'rgba(31,119,180,1)', width: 2}, fillcolor: 'rgba(31,119,180,0.4)',
+              name: 'p(y|x*)', hovertemplate: 'y=%{y:.3f}<br>pdf=%{x:.3f}<extra></extra>' }
+        ];
+        
+        const rightLayout = {
+            xaxis: { range: [0, 3], title: '密度', showticklabels: false },
+            yaxis: { range: [CONFIG.yMin, CONFIG.yMax], showticklabels: false },
+            margin: { l: 10, r: 30, t: 40, b: 40 },
+            showlegend: false,
+            annotations: markers.map(m => ({
+                x: 2.8, y: m, xref: 'x', yref: 'y',
+                text: m.toFixed(3), showarrow: false,
+                font: { color: '#777', size: 10 }, xanchor: 'right'
+            })),
+            shapes: markers.map(m => ({
+                type: 'line', x0: 0, y0: m, x1: 3, y1: m,
+                line: { color: 'rgba(200,200,200,0.9)', width: 1 }
+            }))
+        };
+        
+        // 更新或创建图表
+        const plotConfig = { responsive: true, displayModeBar: false };
+        
+        if (!leftPlotInitialized) {
+            Plotly.newPlot('leftPlot', leftTraces, leftLayout, plotConfig);
+            leftPlotInitialized = true;
+            
+            // 绑定点击事件
+            document.getElementById('leftPlot').on('plotly_click', function(data) {
+                if (data.points && data.points.length > 0) {
+                    const x = data.points[0].x;
+                    if (x >= CONFIG.xMin && x <= CONFIG.xMax) {
+                        addObservation(x);
+                    }
+                }
+            });
+        } else {
+            Plotly.react('leftPlot', leftTraces, leftLayout, plotConfig);
+        }
+        
+        if (!rightPlotInitialized) {
+            Plotly.newPlot('rightPlot', rightTraces, rightLayout, plotConfig);
+            rightPlotInitialized = true;
+        } else {
+            Plotly.react('rightPlot', rightTraces, rightLayout, plotConfig);
+        }
+    }
+
+    // ========== 带动画的平滑更新 ==========
+    function updatePlotsAnimated() {
+        const xGrid = generateGridData();
+        const gp = gpPredict(state.X, state.y, xGrid);
+        
+        // 置信带数据
+        const upper3 = gp.mean.map((m, i) => m + 3 * gp.std[i]);
+        const lower3 = gp.mean.map((m, i) => m - 3 * gp.std[i]);
+        const upper2 = gp.mean.map((m, i) => m + 2 * gp.std[i]);
+        const lower2 = gp.mean.map((m, i) => m - 2 * gp.std[i]);
+        const upper1 = gp.mean.map((m, i) => m + 1 * gp.std[i]);
+        const lower1 = gp.mean.map((m, i) => m - 1 * gp.std[i]);
+        
+        // 真实函数
+        const trueY = xGrid.map(x => trueFunction(x));
+        
+        // 单点预测
+        const pred = gpPredictSingle(state.xStar);
+        
+        // 右图：正态分布
+        const yGridRight = [];
+        const pdfValues = [];
+        const yStep = (CONFIG.yMax - CONFIG.yMin) / 200;
+        for (let i = 0; i <= 200; i++) {
+            const yVal = CONFIG.yMin + i * yStep;
+            yGridRight.push(yVal);
+            pdfValues.push(normalPDF(yVal, pred.mean, pred.std));
+        }
+        const maxPdf = Math.max(...pdfValues);
+        const normalizedPdf = pdfValues.map(p => p / maxPdf * 2.5);
+        
+        // 动画配置
+        const animationConfig = {
+            transition: { duration: 300, easing: 'cubic-in-out' },
+            frame: { duration: 300 }
+        };
+        
+        // 左图动画更新
+        const leftTraceUpdates = [
+            { y: lower3 },  // trace 0
+            { y: upper3 },  // trace 1
+            { y: lower2 },  // trace 2
+            { y: upper2 },  // trace 3
+            { y: lower1 },  // trace 4
+            { y: upper1 },  // trace 5
+            { y: gp.mean }, // trace 6 GP均值
+            { x: state.X, y: state.y, 'error_y.array': state.X.map(() => 0.1) }, // trace 7 观测点
+            { x: [state.xStar, state.xStar] } // trace 8 红线
+        ];
+        
+        // 如果显示真实函数，添加它的更新
+        if (state.showTrue && document.getElementById('leftPlot').data.length > 9) {
+            leftTraceUpdates.push({ y: trueY });
+        }
+        
+        Plotly.animate('leftPlot', {
+            data: leftTraceUpdates,
+            traces: leftTraceUpdates.map((_, i) => i)
+        }, animationConfig);
+        
+        // 更新标题
+        Plotly.relayout('leftPlot', {
+            'title.text': `x* = ${state.xStar.toFixed(3)} → μ = ${pred.mean.toFixed(3)}, σ = ${pred.std.toFixed(3)}`
+        });
+        
+        // 右图动画更新
+        const markers = [-3, -2, -1, 0, 1, 2, 3].map(k => pred.mean + k * pred.std);
+        
+        Plotly.animate('rightPlot', {
+            data: [{ x: normalizedPdf, y: yGridRight }],
+            traces: [0]
+        }, animationConfig);
+        
+        Plotly.relayout('rightPlot', {
+            annotations: markers.map(m => ({
+                x: 2.8, y: m, xref: 'x', yref: 'y',
+                text: m.toFixed(3), showarrow: false,
+                font: { color: '#777', size: 10 }, xanchor: 'right'
+            })),
+            shapes: markers.map(m => ({
+                type: 'line', x0: 0, y0: m, x1: 3, y1: m,
+                line: { color: 'rgba(200,200,200,0.9)', width: 1 }
+            }))
+        });
+    }
+
+    // 快速更新右图和红线（滑块拖动时）
+    function updateSliderVisuals() {
+        const pred = gpPredictSingle(state.xStar);
+        
+        // 更新标题
+        const leftPlot = document.getElementById('leftPlot');
+        Plotly.relayout(leftPlot, {
+            'title.text': `x* = ${state.xStar.toFixed(3)} → μ = ${pred.mean.toFixed(3)}, σ = ${pred.std.toFixed(3)}`,
+            'shapes[0].x0': state.xStar,
+            'shapes[0].x1': state.xStar
+        });
+        
+        // 更新红线（通过数据更新）
+        const numTraces = leftPlot.data.length;
+        const lineTraceIndex = 8; // 红线是第9个 trace（索引8）
+        Plotly.restyle(leftPlot, {
+            x: [[state.xStar, state.xStar]]
+        }, [lineTraceIndex]);
+        
+        // 更新右图
+        const yGridRight = [];
+        const pdfValues = [];
+        const yStep = (CONFIG.yMax - CONFIG.yMin) / 200;
+        for (let i = 0; i <= 200; i++) {
+            const yVal = CONFIG.yMin + i * yStep;
+            yGridRight.push(yVal);
+            pdfValues.push(normalPDF(yVal, pred.mean, pred.std));
+        }
+        const maxPdf = Math.max(...pdfValues);
+        const normalizedPdf = pdfValues.map(p => p / maxPdf * 2.5);
+        
+        const markers = [-3, -2, -1, 0, 1, 2, 3].map(k => pred.mean + k * pred.std);
+        
+        Plotly.restyle('rightPlot', {
+            x: [normalizedPdf],
+            y: [yGridRight]
+        }, [0]);
+        
+        Plotly.relayout('rightPlot', {
+            annotations: markers.map(m => ({
+                x: 2.8, y: m, xref: 'x', yref: 'y',
+                text: m.toFixed(3), showarrow: false,
+                font: { color: '#777', size: 10 }, xanchor: 'right'
+            })),
+            shapes: markers.map(m => ({
+                type: 'line', x0: 0, y0: m, x1: 3, y1: m,
+                line: { color: 'rgba(200,200,200,0.9)', width: 1 }
+            }))
+        });
+    }
+
+    // ========== 交互函数 ==========
+    function addObservation(x) {
+        const y = trueFunction(x);
+        state.X.push(x);
+        state.y.push(y);
+        cacheGPParams();
+        updatePlotsAnimated(); // 使用带动画的更新
+    }
+
+    function toggleTrueFunction() {
+        state.showTrue = !state.showTrue;
+        document.getElementById('toggleBtn').textContent = state.showTrue ? '隐藏真实函数' : '显示真实函数';
+        updatePlots();
+    }
+
+    function resetData() {
+        initializeData();
+        document.getElementById('toggleBtn').textContent = '显示真实函数';
+        document.getElementById('xSlider').value = 0;
+        document.getElementById('sliderValue').textContent = '0.000';
+        updatePlots();
+    }
+
+    // ========== 事件绑定 ==========
+    document.addEventListener('DOMContentLoaded', function() {
+        initializeData();
+        updatePlots();
+        
+        // 滑块事件
+        const slider = document.getElementById('xSlider');
+        const sliderValue = document.getElementById('sliderValue');
+        
+        slider.addEventListener('input', function() {
+            state.xStar = parseFloat(this.value);
+            sliderValue.textContent = state.xStar.toFixed(3);
+            updateSliderVisuals();
+        });
+        
+        // 按钮事件
+        document.getElementById('toggleBtn').addEventListener('click', toggleTrueFunction);
+        document.getElementById('resetBtn').addEventListener('click', resetData);
+    });
+    </script>
+</body>
+</html>

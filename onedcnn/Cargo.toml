@@ -1,0 +1,35 @@
+[package]
+name = "onedcnn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "1D CNN direction prediction for TPC reconstruction"
+
+[[bin]]
+name = "onedcnn"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace dependencies
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+log.workspace = true
+env_logger.workspace = true
+indicatif.workspace = true
+rand.workspace = true
+rand_distr.workspace = true
+
+# Deep learning
+candle-core.workspace = true
+candle-nn.workspace = true
+
+# Local dependencies
+common = { path = "../common" }
+
+# Additional
+toml = "0.8"

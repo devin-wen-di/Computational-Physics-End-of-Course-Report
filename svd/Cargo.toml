@@ -1,0 +1,32 @@
+[package]
+name = "svd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SVD-based direction prediction for TPC reconstruction"
+
+[dependencies]
+# Workspace dependencies
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+log.workspace = true
+env_logger.workspace = true
+indicatif.workspace = true
+
+# Local dependencies
+common = { path = "../common" }
+
+# Linear algebra
+nalgebra = "0.33"
+
+# CSV output
+csv = "1.3"
+
+[[bin]]
+name = "svd"
+path = "src/main.rs"

@@ -1,0 +1,39 @@
+[package]
+name = "dgcnn"
+version = "0.1.0"
+edition = "2021"
+authors = ["Di Wen"]
+description = "DGCNN direction prediction model for TPC reconstruction"
+
+[dependencies]
+common = { path = "../common" }
+
+# CLI and error handling
+anyhow = { workspace = true }
+clap = { workspace = true }
+
+# Candle deep learning framework
+candle-core = "0.8"
+candle-nn = "0.8"
+
+# Data processing
+ndarray = { workspace = true }
+rayon = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Python interop
+pyo3 = { workspace = true }
+
+# Utilities
+rand = "0.8"
+itertools = { workspace = true }
+indicatif = "0.17"
+log = "0.4"
+env_logger = "0.11"
+
+[[bin]]
+name = "dgcnn"
+path = "src/main.rs"

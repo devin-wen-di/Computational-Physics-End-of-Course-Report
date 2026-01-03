@@ -1,0 +1,11 @@
+[package]
+name = "common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ndarray.workspace = true
+pyo3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
